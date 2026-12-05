@@ -1,15 +1,18 @@
 --[[=========================================================
-  🎱 Crazy 8 Ball — Aim Line + Bounce Prediction  (V1.1)
+  🎱 Crazy 8 Ball — Aim Line + Bounce Prediction  (V2.0)
   - Overlay محلي فقط (لا يُرسل شيئاً للسيرفر)
-  - خط التصويب من الكرة البيضاء + ارتداده (حتى 6 ارتدادات)
-  - كرة شبحية + مسار الكرة المصدومة + انحراف البيضاء + الفتحات (تقدير)
-  V1.1:
-   * إذا كانت العصا غير موجودة/بعيدة => يستخدم اتجاه الكاميرا تلقائياً
-     (قبل ذلك كان يتوقف بصمت ولا يرسم شيئاً)
-   * حالة صغيرة تحت زر 🎱 تظهر دائماً (تعرف السبب بدون فتح القائمة)
-   * "اختبار الرسم": يرسم علامة X وإطاراً وسط الشاشة 3 ثوانٍ
-     (إذا ما ظهرت => المشكلة في عرض الواجهة وليست في الطاولة)
-   * DIAG لا يركّب hook افتراضياً (hookmetamethod أغلق Roblox على Delta)
+
+  V2.0 (مقارنة بـ V1.1):
+   1) الاتجاه من العصا: يبحث عن العصا بنفسه (ClientVisuals / الطاولة /
+      الشخصية / الكاميرا) ويحسب محورها الحقيقي (PCA) بدل الكاميرا.
+      الحالة تظهر تحت زر 🎱: "stick" = من العصا ، "camera" = بديل.
+   2) الخط يصل دائماً للحافة المقابلة (بدون حد طول) + ارتدادات.
+   3) كشف دخول الجيب بتقاطع حقيقي (دائرة الفتحة) وليس فقط عند الجدار:
+        ✔ مؤكد / ◐ حافة / ✖ لا يدخل / ⚠ البيضاء تدخل (فاول)
+      مع لوحة نص (HUD) وخريطة علوية تعملان من أي زاوية كاميرا.
+   4) لكل كرة لونها الخاص (لون الكرة نفسها) ، والبيضاء بيضاء.
+   5) مسار الكرة المصدومة بعد الجدار (حتى 3 ارتدادات) مع علامة
+      عند كل نقطة ارتداد وعلامة للموضع النهائي.
 =========================================================]]
 
 local Players = game:GetService("Players")
@@ -26,14 +29,13 @@ if env.C8Line_Kill then
 	env.C8Line_Kill = nil
 end
 
-local BIND = "C8AimLine_V1"
+local BIND = "C8AimLine_V2"
 local Running = true
 local conns = {}
 local function track(c) conns[#conns + 1] = c return c end
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 
--- ⛔ تركيب hook على __namecall أغلق Roblox بالكامل على Delta (جوال).
--- لا تغيّره إلى true إلا إذا كنت متأكداً أن الـ executor يدعمه.
+-- ⛔ تركيب hook على __namecall أغلق Roblox على Delta (جوال). لا تغيّره.
 local ALLOW_HOOK = false
 
 --=========================================================
@@ -41,24 +43,37 @@ local ALLOW_HOOK = false
 --=========================================================
 local CFG = {
 	Enabled = true,
-	Bounces = 3,        -- عدد الارتدادات المرسومة (1..6)
-	Source = 1,         -- 1 = عصا اللعبة (مع رجوع للكاميرا) ، 2 = الكاميرا
-	Ghost = true,       -- كرة شبحية عند الملامسة
-	ObjPath = true,     -- مسار الكرة المصدومة + انحراف البيضاء
-	Pockets = true,     -- إيقاف الخط عند الفتحات (تقدير)
-	Cushion = 0.29,     -- سمك الحافة المطروح من نصف القماش
-	BallR = 0.18,       -- نصف قطر الكرة
-	MaxLen = 90,        -- أقصى طول للخط الرئيسي (studs)
-	Thick = 3,          -- سماكة الخط بالبكسل
+	Bounces = 3,         -- ارتدادات البيضاء (1..6)
+	ObjBounces = 2,      -- ارتدادات الكرة المصدومة (0..3)
+	Source = 1,          -- 1 = العصا (مع رجوع للكاميرا) ، 2 = الكاميرا
+	Ghost = true,
+	ObjPath = true,
+	Pockets = true,      -- كشف دخول الجيب
+	ShowPockets = true,  -- إظهار حلقات كل الفتحات (لمعايرة الحجم)
+	PocketScale = 1.0,
+	MiniMap = true,
+	MapPos = 1,          -- 1 أعلى يمين ، 2 أعلى يسار ، 3 أسفل يمين ، 4 أسفل يسار
+	MapSize = 2,         -- 1 صغير ، 2 وسط ، 3 كبير
+	MapRot = 0,          -- تدوير الخريطة بمضاعفات 90°
+	HUD = true,
+	Cushion = 0.29,
+	BallR = 0.18,
+	Thick = 3,
 }
 local SOURCES = { "CUE STICK", "CAMERA" }
-local OBJ_LEN, CUE_LEN = 14, 5
+local MAP_W = { 170, 230, 300 }
 local CORNER_R, SIDE_R = 0.85, 0.6
-local STICK_MAX_DIST, CAMERA_MAX_DIST = 22, 70
+local STICK_MAX_DIST, CAMERA_MAX_DIST = 45, 70
 
 --=========================================================
--- GUI
+-- أدوات واجهة
 --=========================================================
+local function corner(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = o
+end
+
 local gui = Instance.new("ScreenGui")
 gui.Name = "C8AimLine"
 gui.ResetOnSpawn = false
@@ -81,7 +96,7 @@ layer.Active = false
 layer.ZIndex = 1
 layer.Parent = gui
 
-local pool = { lines = {}, circles = {} }
+local pool = { lines = {}, circles = {}, strokes = {} }
 local drawn = { l = 0, c = 0 }
 
 local function getLine(i)
@@ -115,13 +130,13 @@ local function getCircle(i)
 		s.Parent = f
 		f.Parent = layer
 		pool.circles[i] = f
+		pool.strokes[i] = s
 	end
-	return f
+	return f, pool.strokes[i]
 end
 
 local NEAR = 0.2
 
--- خط بإحداثيات الشاشة
 local function seg2d(pa, pb, color, thick, transp)
 	local dx, dy = pb.X - pa.X, pb.Y - pa.Y
 	local len = math.sqrt(dx * dx + dy * dy)
@@ -136,20 +151,21 @@ local function seg2d(pa, pb, color, thick, transp)
 	f.Visible = true
 end
 
--- دائرة بإحداثيات الشاشة
-local function circle2d(px, py, rad, color)
+local function circle2d(px, py, rad, color, th, trans)
 	if rad < 2 then rad = 2 end
 	drawn.c = drawn.c + 1
-	local f = getCircle(drawn.c)
+	local f, s = getCircle(drawn.c)
 	f.Position = UDim2.fromOffset(px, py)
 	f.Size = UDim2.fromOffset(rad * 2, rad * 2)
-	local s = f:FindFirstChildOfClass("UIStroke")
-	if s then s.Color = color end
+	s.Color = color
+	s.Thickness = th or 2
+	s.Transparency = trans or 0
 	f.Visible = true
 end
 
--- خط في العالم
-local function drawLine(a, b, color, thick, transp)
+-- أوامر الخطوط (تُرسم على مرحلتين: إطار أسود ثم الخط الملون)
+local cmd = { n = 0 }
+local function pushLine(a, b, color, thick, transp, casing)
 	local cf = Camera.CFrame
 	local za = -(cf:PointToObjectSpace(a)).Z
 	local zb = -(cf:PointToObjectSpace(b)).Z
@@ -161,17 +177,30 @@ local function drawLine(a, b, color, thick, transp)
 	end
 	local pa = Camera:WorldToViewportPoint(a)
 	local pb = Camera:WorldToViewportPoint(b)
-	seg2d(Vector2.new(pa.X, pa.Y), Vector2.new(pb.X, pb.Y), color, thick, transp)
+	cmd.n = cmd.n + 1
+	cmd[cmd.n] = { Vector2.new(pa.X, pa.Y), Vector2.new(pb.X, pb.Y), color, thick, transp, casing }
 end
 
--- دائرة في العالم
-local function drawCircle(c, r, color)
+local function flushLines()
+	for i = 1, cmd.n do
+		local c = cmd[i]
+		if c[6] then seg2d(c[1], c[2], c[6], c[4] + 3, 0.45) end
+	end
+	for i = 1, cmd.n do
+		local c = cmd[i]
+		seg2d(c[1], c[2], c[3], c[4], c[5])
+		cmd[i] = nil
+	end
+	cmd.n = 0
+end
+
+local function drawCircle(c, r, color, th, trans)
 	local cf = Camera.CFrame
 	if -(cf:PointToObjectSpace(c)).Z < NEAR then return end
 	local p = Camera:WorldToViewportPoint(c)
 	local q = Camera:WorldToViewportPoint(c + cf.RightVector * r)
 	local rad = math.sqrt((q.X - p.X) ^ 2 + (q.Y - p.Y) ^ 2)
-	circle2d(p.X, p.Y, rad, color)
+	circle2d(p.X, p.Y, rad, color, th, trans)
 end
 
 local function endFrame()
@@ -183,7 +212,7 @@ local function endFrame()
 	end
 end
 
--- اختبار عرض الواجهة (لا يحتاج الطاولة)
+-- اختبار عرض الواجهة
 local testUntil = 0
 local function drawTest()
 	if os.clock() >= testUntil then return end
@@ -196,7 +225,136 @@ local function drawTest()
 	seg2d(Vector2.new(cx + 110, cy - 110), Vector2.new(cx + 110, cy + 110), grn, 3, 0)
 	seg2d(Vector2.new(cx + 110, cy + 110), Vector2.new(cx - 110, cy + 110), grn, 3, 0)
 	seg2d(Vector2.new(cx - 110, cy + 110), Vector2.new(cx - 110, cy - 110), grn, 3, 0)
-	circle2d(cx, cy, 60, Color3.new(1, 1, 1))
+	circle2d(cx, cy, 60, Color3.new(1, 1, 1), 2, 0)
+end
+
+-- علامة نصية فوق الفتحة المستهدفة
+local tag = Instance.new("TextLabel")
+tag.AnchorPoint = Vector2.new(0.5, 1)
+tag.Size = UDim2.fromOffset(110, 22)
+tag.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+tag.BackgroundTransparency = 0.25
+tag.BorderSizePixel = 0
+tag.Font = Enum.Font.GothamBold
+tag.TextSize = 14
+tag.TextColor3 = Color3.new(1, 1, 1)
+tag.Text = ""
+tag.Visible = false
+tag.ZIndex = 6
+tag.Parent = gui
+corner(tag, 6)
+local tagWorld, tagText, tagCol
+
+-- لوحة النص العلوية (HUD)
+local hud = Instance.new("TextLabel")
+hud.AnchorPoint = Vector2.new(0.5, 0)
+hud.Position = UDim2.new(0.5, 0, 0, 44)
+hud.Size = UDim2.fromOffset(330, 28)
+hud.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+hud.BackgroundTransparency = 0.12
+hud.BorderSizePixel = 0
+hud.Font = Enum.Font.GothamBold
+hud.TextScaled = true
+hud.TextColor3 = Color3.new(1, 1, 1)
+hud.Text = ""
+hud.Visible = false
+hud.ZIndex = 15
+hud.Parent = gui
+corner(hud, 8)
+do
+	local tc = Instance.new("UITextSizeConstraint")
+	tc.MaxTextSize = 16
+	tc.MinTextSize = 9
+	tc.Parent = hud
+	local pd = Instance.new("UIPadding")
+	pd.PaddingLeft, pd.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+	pd.Parent = hud
+end
+
+-- الخريطة العلوية
+local mm = Instance.new("Frame")
+mm.Name = "Map"
+mm.BackgroundColor3 = Color3.fromRGB(14, 78, 52)
+mm.BackgroundTransparency = 0.1
+mm.BorderSizePixel = 0
+mm.ClipsDescendants = true
+mm.Active = false
+mm.ZIndex = 10
+mm.Visible = false
+mm.Parent = gui
+corner(mm, 8)
+do
+	local s = Instance.new("UIStroke")
+	s.Color = Color3.fromRGB(235, 235, 235)
+	s.Thickness = 2
+	s.Parent = mm
+end
+local mmPool = { l = {}, d = {}, s = {} }
+local mmN = { l = 0, d = 0 }
+
+local function mmLine(ax, ay, bx, by, col, th, tr)
+	local dx, dy = bx - ax, by - ay
+	local len = math.sqrt(dx * dx + dy * dy)
+	if len < 0.5 then return end
+	mmN.l = mmN.l + 1
+	local f = mmPool.l[mmN.l]
+	if not f then
+		f = Instance.new("Frame")
+		f.BorderSizePixel = 0
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.ZIndex = 12
+		f.Visible = false
+		f.Parent = mm
+		mmPool.l[mmN.l] = f
+	end
+	f.BackgroundColor3 = col
+	f.BackgroundTransparency = tr or 0
+	f.Position = UDim2.fromOffset((ax + bx) / 2, (ay + by) / 2)
+	f.Size = UDim2.fromOffset(len, th)
+	f.Rotation = math.deg(atan2(dy, dx))
+	f.Visible = true
+end
+
+local function mmDot(x, y, rad, fill, sc, sth, ft)
+	mmN.d = mmN.d + 1
+	local f = mmPool.d[mmN.d]
+	if not f then
+		f = Instance.new("Frame")
+		f.BorderSizePixel = 0
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.ZIndex = 13
+		f.Visible = false
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(1, 0)
+		c.Parent = f
+		local s = Instance.new("UIStroke")
+		s.Parent = f
+		f.Parent = mm
+		mmPool.d[mmN.d] = f
+		mmPool.s[mmN.d] = s
+	end
+	local s = mmPool.s[mmN.d]
+	f.Position = UDim2.fromOffset(x, y)
+	f.Size = UDim2.fromOffset(rad * 2, rad * 2)
+	f.BackgroundColor3 = fill or Color3.new(0, 0, 0)
+	f.BackgroundTransparency = fill and (ft or 0) or 1
+	if sc then
+		s.Enabled = true
+		s.Color = sc
+		s.Thickness = sth or 1
+	else
+		s.Enabled = false
+	end
+	f.Visible = true
+end
+
+local function mmFinish()
+	for i = mmN.l + 1, #mmPool.l do
+		if mmPool.l[i].Visible then mmPool.l[i].Visible = false end
+	end
+	for i = mmN.d + 1, #mmPool.d do
+		if mmPool.d[i].Visible then mmPool.d[i].Visible = false end
+	end
 end
 
 --=========================================================
@@ -232,7 +390,92 @@ end
 local function fmt2(v) return string.format("(%.2f, %.2f)", v.X, v.Y) end
 
 --=========================================================
--- الهندسة: إطار الطاولة + المحاكاة (جدران / كرات / فتحات)
+-- ألوان الكرات
+--=========================================================
+local PAL = {
+	Color3.fromRGB(250, 214, 0), Color3.fromRGB(20, 90, 220), Color3.fromRGB(235, 40, 40),
+	Color3.fromRGB(130, 60, 190), Color3.fromRGB(255, 125, 10), Color3.fromRGB(10, 160, 70),
+	Color3.fromRGB(150, 30, 40), Color3.fromRGB(25, 25, 25),
+}
+local WHITE = Color3.new(1, 1, 1)
+local BLACK = Color3.new(0, 0, 0)
+local infoCache = setmetatable({}, { __mode = "k" })
+
+local function chromaOf(c)
+	return math.max(c.R, c.G, c.B) - math.min(c.R, c.G, c.B)
+end
+
+-- يرجع { col, num, stripe, cue }
+local function ballInfo(part)
+	local ci = infoCache[part]
+	if ci then return ci end
+	local nm = part.Name
+	local info = { col = WHITE, num = nil, stripe = false, cue = false }
+	if nm:lower():find("cue", 1, true) then
+		info.cue = true
+	else
+		local num = tonumber(nm:match("(%d+)"))
+		if not num then
+			local a = part:GetAttribute("Number") or part:GetAttribute("BallNumber") or part:GetAttribute("Id")
+			num = tonumber(a)
+		end
+		if num and num >= 1 and num <= 15 then
+			info.num = num
+			info.stripe = num >= 9
+		end
+		local col
+		local at = part:GetAttribute("Color")
+		if typeof(at) == "Color3" then
+			col = at
+		elseif typeof(at) == "BrickColor" then
+			col = at.Color
+		end
+		if not col and chromaOf(part.Color) > 0.22 then col = part.Color end
+		if not col and info.num then col = PAL[(info.num - 1) % 8 + 1] end
+		if not col then
+			for _, d in ipairs(part:GetDescendants()) do
+				local c2
+				if d:IsA("SpecialMesh") then
+					local vc = d.VertexColor
+					c2 = Color3.new(vc.X, vc.Y, vc.Z)
+				elseif d:IsA("SurfaceAppearance") then
+					c2 = d.Color
+				end
+				if c2 and chromaOf(c2) > 0.22 then
+					col = c2
+					break
+				end
+			end
+		end
+		if not col then
+			local pc = part.Color
+			if math.max(pc.R, pc.G, pc.B) < 0.2 then
+				col = pc
+			else
+				local h = 0
+				for i = 1, #nm do h = (h * 31 + nm:byte(i)) % 997 end
+				col = Color3.fromHSV((h % 360) / 360, 0.75, 1)
+			end
+		end
+		info.col = col
+	end
+	infoCache[part] = info
+	return info
+end
+
+local function ballLabel(part, bi)
+	return bi.num and ("#" .. bi.num) or part.Name
+end
+
+-- لون الخط + لون الإطار (للقراءة على أي قماش)
+local function lineCol(col)
+	local l = 0.299 * col.R + 0.587 * col.G + 0.114 * col.B
+	if l < 0.22 then return col:Lerp(WHITE, 0.3), WHITE end
+	return col, BLACK
+end
+
+--=========================================================
+-- الهندسة: إطار الطاولة + العصا
 --=========================================================
 local function frameOf(cloth)
 	local cf = cloth.CFrame
@@ -248,35 +491,121 @@ local function charPos()
 	return hrp and hrp.Position or nil
 end
 
--- اتجاه العصا: المحور الأطول للموديل (مسقط على سطح الطاولة) ويتجه نحو الكرة البيضاء
-local function stickDir(stick, cuePos)
-	local ok, cf, size = pcall(stick.GetBoundingBox, stick)
-	if not ok or not cf then return nil end
-	local axes = {
-		{ cf.RightVector, size.X },
-		{ cf.UpVector, size.Y },
-		{ cf.LookVector, size.Z },
-	}
-	table.sort(axes, function(a, b) return a[2] > b[2] end)
-	local v = axes[1][1]
-	v = Vector3.new(v.X, 0, v.Z)
-	if v.Magnitude < 0.05 then return nil end
-	v = v.Unit
-	local toBall = Vector3.new(cuePos.X - cf.Position.X, 0, cuePos.Z - cf.Position.Z)
-	if toBall:Dot(v) < 0 then v = -v end
-	return v
-end
-
-local function nearestCue(balls, refPos)
-	local best, bestD, bestFolder
-	for _, f in ipairs(balls:GetChildren()) do
-		local cue = f:FindFirstChild("CueBall")
-		if cue and cue:IsA("BasePart") then
-			local d = (cue.Position - refPos).Magnitude
-			if not bestD or d < bestD then best, bestD, bestFolder = cue, d, f end
+-- المحور الأطول للعصا بتحليل PCA على زوايا الأجزاء المرئية
+-- يرجع: اتجاه أفقي (غير مقلوب) ، المركز ، نسبة الاستطالة
+local function stickAxis(inst)
+	local parts = {}
+	if inst:IsA("BasePart") then
+		parts[1] = inst
+	else
+		for _, p in ipairs(inst:GetDescendants()) do
+			if p:IsA("BasePart") and p.Transparency < 0.95 then
+				parts[#parts + 1] = p
+				if #parts >= 40 then break end
+			end
 		end
 	end
-	return best, bestD, bestFolder
+	if #parts == 0 then return nil end
+	local pts, n = {}, 0
+	local cx, cy, cz = 0, 0, 0
+	for _, p in ipairs(parts) do
+		local cf, s = p.CFrame, p.Size * 0.5
+		for sx = -1, 1, 2 do
+			for sy = -1, 1, 2 do
+				for sz = -1, 1, 2 do
+					local w = cf * Vector3.new(sx * s.X, sy * s.Y, sz * s.Z)
+					n = n + 1
+					pts[n] = w
+					cx, cy, cz = cx + w.X, cy + w.Y, cz + w.Z
+				end
+			end
+		end
+	end
+	cx, cy, cz = cx / n, cy / n, cz / n
+	local xx, xy, xz, yy, yz, zz = 0, 0, 0, 0, 0, 0
+	for i = 1, n do
+		local w = pts[i]
+		local a, b, c = w.X - cx, w.Y - cy, w.Z - cz
+		xx, xy, xz = xx + a * a, xy + a * b, xz + a * c
+		yy, yz, zz = yy + b * b, yz + b * c, zz + c * c
+	end
+	local vx, vy, vz = 0.8, 0.45, 0.3
+	local l1 = 0
+	for _ = 1, 12 do
+		local wx = xx * vx + xy * vy + xz * vz
+		local wy = xy * vx + yy * vy + yz * vz
+		local wz = xz * vx + yz * vy + zz * vz
+		local m = math.sqrt(wx * wx + wy * wy + wz * wz)
+		if m < 1e-9 then return nil end
+		vx, vy, vz = wx / m, wy / m, wz / m
+		l1 = m
+	end
+	local rest = (xx + yy + zz) - l1
+	if rest < 1e-9 then rest = 1e-9 end
+	local ratio = l1 / rest
+	if ratio < 2 then return nil end -- ليس جسماً طويلاً
+	local h = Vector3.new(vx, 0, vz)
+	if h.Magnitude < 0.08 then return nil end
+	return h.Unit, Vector3.new(cx, cy, cz), ratio
+end
+
+local function isStickName(n)
+	n = n:lower()
+	if n:find("ball", 1, true) then return false end
+	return (n:find("cue", 1, true) or n:find("stick", 1, true)
+		or n:find("taco", 1, true) or n:find("queue", 1, true)) ~= nil
+end
+
+local stickCands, stickScanT = {}, -10
+local function scanSticks(cvf)
+	local found = {}
+	local function consider(root, limit)
+		if not root then return end
+		local okd, list = pcall(root.GetDescendants, root)
+		if not okd then return end
+		for i = 1, math.min(#list, limit) do
+			local d = list[i]
+			if (d:IsA("Model") or d:IsA("BasePart")) and isStickName(d.Name) then
+				found[#found + 1] = d
+			end
+		end
+	end
+	consider(cvf, 2500)
+	consider(workspace:FindFirstChild("Tables"), 4000)
+	consider(LP.Character, 600)
+	consider(Camera, 400)
+	for _, d in ipairs(workspace:GetChildren()) do
+		if (d:IsA("Model") or d:IsA("BasePart")) and isStickName(d.Name) then
+			found[#found + 1] = d
+		end
+	end
+	local set = {}
+	for _, d in ipairs(found) do set[d] = true end
+	local out = {}
+	for _, d in ipairs(found) do
+		local nested = false
+		local a = d.Parent
+		while a and a ~= workspace and a ~= game do
+			if set[a] then
+				nested = true
+				break
+			end
+			a = a.Parent
+		end
+		if not nested then out[#out + 1] = d end
+	end
+	stickCands = out
+end
+
+local lastStick = { dir = nil, t = -10 }
+
+local function nearestCue(cues, refPos)
+	local best, bestD
+	for _, c in ipairs(cues) do
+		local d = (c[1].Position - refPos).Magnitude
+		if not bestD or d < bestD then best, bestD = c, d end
+	end
+	return best, bestD
 end
 
 local function pickContext()
@@ -284,44 +613,64 @@ local function pickContext()
 	local balls = cvf and cvf:FindFirstChild("Balls")
 	if not balls then return nil, "لا يوجد ClientVisuals.Balls (ادخل مباراة)" end
 
-	-- العصا (اختياري): إذا غابت أو بعدت نرجع للكاميرا
-	local stickModel = cvf:FindFirstChild("CueStick")
-	local stickCF
-	if CFG.Source == 1 and stickModel and stickModel:IsA("Model") then
-		local okp, cf = pcall(stickModel.GetPivot, stickModel)
-		if okp then stickCF = cf end
+	local cues = {}
+	for _, f in ipairs(balls:GetChildren()) do
+		local c = f:FindFirstChild("CueBall")
+		if c and c:IsA("BasePart") then cues[#cues + 1] = { c, f } end
 	end
+	if #cues == 0 then return nil, "لا توجد كرة بيضاء" end
 
-	local usedStick, fallback = false, false
-	local best, bestD, bestFolder
-
-	if stickCF then
-		best, bestD, bestFolder = nearestCue(balls, stickCF.Position)
-		if best and bestD <= STICK_MAX_DIST then
-			usedStick = true
-		else
-			fallback = true
+	-- العصا: ابحث عن المرشحين وخذ الأقرب لكرة بيضاء
+	local stick, sdir, bestCue, bestD
+	if CFG.Source == 1 then
+		if os.clock() - stickScanT > 0.6 then
+			stickScanT = os.clock()
+			pcall(scanSticks, cvf)
 		end
-	elseif CFG.Source == 1 then
-		fallback = true
+		for _, inst in ipairs(stickCands) do
+			local rough
+			if inst.Parent then
+				if inst:IsA("BasePart") then
+					rough = inst.Position
+				else
+					local okp, pv = pcall(inst.GetPivot, inst)
+					if okp then rough = pv.Position end
+				end
+			end
+			local near = false
+			if rough then
+				local _, dr = nearestCue(cues, rough)
+				near = dr ~= nil and dr <= STICK_MAX_DIST + 30
+			end
+			if near then
+				local h, cen = stickAxis(inst)
+				if h then
+					local c, d = nearestCue(cues, cen)
+					if c and d <= STICK_MAX_DIST and (not bestD or d < bestD) then
+						bestD, bestCue, stick = d, c, inst
+						local tb = Vector3.new(c[1].Position.X - cen.X, 0, c[1].Position.Z - cen.Z)
+						sdir = (tb:Dot(h) < 0) and -h or h
+					end
+				end
+			end
+		end
 	end
 
-	if not usedStick then
+	local usedStick = sdir ~= nil
+	if not bestCue then
 		local ref = charPos() or Camera.CFrame.Position
-		best, bestD, bestFolder = nearestCue(balls, ref)
-		if best and bestD > CAMERA_MAX_DIST then
-			-- جرّب القرب من الكاميرا نفسها
-			local b2, d2, f2 = nearestCue(balls, Camera.CFrame.Position)
-			if b2 and d2 < bestD then best, bestD, bestFolder = b2, d2, f2 end
+		local c, d = nearestCue(cues, ref)
+		if c and d > CAMERA_MAX_DIST then
+			local c2, d2 = nearestCue(cues, Camera.CFrame.Position)
+			if c2 and d2 < d then c, d = c2, d2 end
 		end
+		if not c then return nil, "لا توجد كرة بيضاء" end
+		if d > CAMERA_MAX_DIST then return nil, "الطاولة بعيدة (" .. math.floor(d) .. ")" end
+		bestCue = c
 	end
 
-	if not best then return nil, "لا توجد كرة بيضاء" end
-	if bestD > CAMERA_MAX_DIST and not usedStick then
-		return nil, "الطاولة بعيدة (" .. math.floor(bestD) .. ")"
-	end
-
-	local num = bestFolder.Name:match("Balls_(.+)")
+	local cue, folder = bestCue[1], bestCue[2]
+	local num = folder.Name:match("Balls_(.+)")
 	local tbls = workspace:FindFirstChild("Tables")
 	local tbl = tbls and num and tbls:FindFirstChild("Table_" .. num)
 	local cloth = tbl and tbl:FindFirstChild("Cloth")
@@ -329,15 +678,18 @@ local function pickContext()
 		return nil, "لا توجد Table_" .. tostring(num) .. "/Cloth"
 	end
 	return {
-		folder = bestFolder, cue = best, num = num, tbl = tbl, cloth = cloth,
-		stick = usedStick and stickModel or nil, fallback = fallback,
+		folder = folder, cue = cue, num = num, tbl = tbl, cloth = cloth,
+		stick = stick, sdir = sdir, fallback = (CFG.Source == 1 and not usedStick),
 	}
 end
 
 local function aimDirection(ctx)
-	if ctx.stick then
-		local d = stickDir(ctx.stick, ctx.cue.Position)
-		if d then return d, "stick" end
+	if ctx.sdir then
+		lastStick.dir, lastStick.t = ctx.sdir, os.clock()
+		return ctx.sdir, "stick"
+	end
+	if CFG.Source == 1 and lastStick.dir and os.clock() - lastStick.t < 0.6 then
+		return lastStick.dir, "stick*"
 	end
 	local cf = Camera.CFrame
 	local l = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
@@ -349,6 +701,88 @@ local function aimDirection(ctx)
 	return l.Unit, "camera"
 end
 
+--=========================================================
+-- الفتحات: كشف تلقائي من أجزاء الطاولة ، وإلا تقدير
+--=========================================================
+local detCache = setmetatable({}, { __mode = "k" })
+local pkCache = setmetatable({}, { __mode = "k" })
+
+local function pocketList(ctx, Hx, Hz)
+	local cloth = ctx.cloth
+	local sig = string.format("%.2f_%.2f_%.2f", Hx, Hz, CFG.PocketScale)
+	local pc = pkCache[ctx.tbl]
+	if pc and pc.sig == sig then return pc.list, pc.det end
+
+	local det = detCache[ctx.tbl]
+	if det == nil then
+		det = false
+		local origin, ux, uz = frameOf(cloth)
+		if origin then
+			local pts = {}
+			for _, d in ipairs(ctx.tbl:GetDescendants()) do
+				if d:IsA("BasePart") then
+					local nm = d.Name:lower()
+					if nm:find("pocket", 1, true) or (nm:find("hole", 1, true) and not nm:find("holder", 1, true)) then
+						local dd = d.Position - origin
+						local q = Vector2.new(dd:Dot(ux), dd:Dot(uz))
+						local dup = false
+						for _, p in ipairs(pts) do
+							if (p - q).Magnitude < 0.9 then
+								dup = true
+								break
+							end
+						end
+						if not dup then pts[#pts + 1] = q end
+					end
+				end
+			end
+			local okAll = #pts >= 4 and #pts <= 8
+			if okAll then
+				for _, q in ipairs(pts) do
+					if math.abs(q.X) > cloth.Size.X / 2 + 3 or math.abs(q.Y) > cloth.Size.Z / 2 + 3 then
+						okAll = false
+					end
+				end
+			end
+			if okAll then det = pts end
+		end
+		detCache[ctx.tbl] = det
+	end
+
+	local longX = cloth.Size.X >= cloth.Size.Z
+	local list = {}
+	if det then
+		for _, q in ipairs(det) do
+			local side
+			if longX then
+				side = math.abs(q.X) < cloth.Size.X * 0.17
+			else
+				side = math.abs(q.Y) < cloth.Size.Z * 0.17
+			end
+			list[#list + 1] = { pos = q, side = side }
+		end
+	else
+		for _, sx in ipairs({ -1, 1 }) do
+			for _, sz in ipairs({ -1, 1 }) do
+				list[#list + 1] = { pos = Vector2.new(sx * Hx, sz * Hz), side = false }
+			end
+			if longX then
+				list[#list + 1] = { pos = Vector2.new(0, sx * Hz), side = true }
+			else
+				list[#list + 1] = { pos = Vector2.new(sx * Hx, 0), side = true }
+			end
+		end
+	end
+	for _, pk in ipairs(list) do
+		pk.R = (pk.side and SIDE_R or CORNER_R) * CFG.PocketScale
+	end
+	pkCache[ctx.tbl] = { sig = sig, list = list, det = det and true or false }
+	return list, det and true or false
+end
+
+--=========================================================
+-- المحاكاة: جدران / كرات / فتحات
+--=========================================================
 local function predict(ctx, dir3)
 	local cloth = ctx.cloth
 	local origin, ux, uz = frameOf(cloth)
@@ -372,8 +806,8 @@ local function predict(ctx, dir3)
 	local d2 = Vector2.new(dir3:Dot(ux), dir3:Dot(uz))
 	if d2.Magnitude < 1e-4 then return nil end
 	d2 = d2.Unit
+	local diag = 2 * math.sqrt(Hx * Hx + Hz * Hz)
 
-	-- الكرات الأخرى على نفس الطاولة
 	local obs = {}
 	for _, b in ipairs(ctx.folder:GetChildren()) do
 		if b ~= ctx.cue and b:IsA("BasePart") and b.Transparency < 0.95 then
@@ -385,29 +819,15 @@ local function predict(ctx, dir3)
 		end
 	end
 
-	-- الفتحات (تقدير): 4 زوايا + منتصفا الطولين
-	local pockets = {}
-	if CFG.Pockets then
-		for _, sx in ipairs({ -1, 1 }) do
-			for _, sz in ipairs({ -1, 1 }) do
-				pockets[#pockets + 1] = { Vector2.new(sx * Hx, sz * Hz), CORNER_R }
-			end
-			pockets[#pockets + 1] = { Vector2.new(0, sx * Hz), SIDE_R }
-		end
-	end
-	local function nearPocket(p)
-		for _, pk in ipairs(pockets) do
-			if (p - pk[1]).Magnitude < pk[2] then return true end
-		end
-		return false
-	end
+	local pockets, detected = {}, false
+	if CFG.Pockets then pockets, detected = pocketList(ctx, Hx, Hz) end
 
 	local function trace(p, d, obstacles, maxBounces, maxLen)
 		local segs, hit = {}, nil
+		local near = math.huge
 		local remaining = maxLen
 		local pos, dir = p, d
 		for i = 0, maxBounces do
-			-- زمن الوصول للجدار
 			local tx, tz = math.huge, math.huge
 			if dir.X > 1e-7 then tx = (Hx - pos.X) / dir.X elseif dir.X < -1e-7 then tx = (-Hx - pos.X) / dir.X end
 			if dir.Y > 1e-7 then tz = (Hz - pos.Y) / dir.Y elseif dir.Y < -1e-7 then tz = (-Hz - pos.Y) / dir.Y end
@@ -415,7 +835,6 @@ local function predict(ctx, dir3)
 			if tz < 0 then tz = 0 end
 			local tw = math.min(tx, tz)
 
-			-- زمن ملامسة أول كرة
 			local tb, qb = math.huge, nil
 			for k = 1, #obstacles do
 				local q = obstacles[k]
@@ -429,8 +848,33 @@ local function predict(ctx, dir3)
 				end
 			end
 
+			-- الفتحات: تقاطع المسار مع دائرة كل فتحة
+			local tp, pk = math.huge, nil
+			local lim = math.min(tw, tb, remaining)
+			for k = 1, #pockets do
+				local pc = pockets[k]
+				local f = pos - pc.pos
+				local bb = f:Dot(dir)
+				local ff = f:Dot(f)
+				local tc = -bb
+				if tc > 0 and tc <= lim + pc.R then
+					local ratio = math.sqrt(math.max(0, ff - bb * bb)) / pc.R
+					if ratio < near then near = ratio end
+				end
+				local disc = bb * bb - (ff - pc.R * pc.R)
+				if disc >= 0 then
+					local t = -bb - math.sqrt(disc)
+					if t < 0 then
+						if tc > 0 then t = 0 else t = math.huge end
+					end
+					if t < tp then tp, pk = t, pc end
+				end
+			end
+
 			local kind, t
-			if qb and tb <= tw and tb <= remaining then
+			if pk and tp <= tb and tp <= tw and tp <= remaining then
+				kind, t = "pocket", tp
+			elseif qb and tb <= tw and tb <= remaining then
 				kind, t = "ball", tb
 			elseif tw <= remaining then
 				kind, t = "wall", tw
@@ -439,19 +883,22 @@ local function predict(ctx, dir3)
 			end
 
 			local b = pos + dir * t
-			segs[#segs + 1] = { a = pos, b = b, i = i }
+			if kind == "pocket" then b = pk.pos end
+			segs[#segs + 1] = { a = pos, b = b, i = i, kind = kind }
 			remaining = remaining - t
 
 			if kind == "ball" then
 				hit = { ghost = b, ball = qb, dirIn = dir }
 				break
+			elseif kind == "pocket" then
+				local f = pos - pk.pos
+				local bb = f:Dot(dir)
+				local ratio = math.sqrt(math.max(0, f:Dot(f) - bb * bb)) / pk.R
+				hit = { pocket = pk.pos, pk = pk, ratio = ratio, sure = ratio <= 0.55 }
+				break
 			elseif kind == "end" then
 				break
 			else
-				if #pockets > 0 and nearPocket(b) then
-					hit = { pocket = b }
-					break
-				end
 				if tx < tz then
 					dir = Vector2.new(-dir.X, dir.Y)
 				elseif tz < tx then
@@ -462,11 +909,14 @@ local function predict(ctx, dir3)
 				pos = b
 			end
 		end
-		return segs, hit
+		return segs, hit, near
 	end
 
-	local segs, hit = trace(p0, d2, obs, CFG.Bounces, CFG.MaxLen)
-	local pred = { segs = segs, hit = hit, to2 = to2, to3 = to3, p0 = p0, d2 = d2 }
+	local segs, hit = trace(p0, d2, obs, CFG.Bounces, diag * (CFG.Bounces + 1) * 1.1)
+	local pred = {
+		segs = segs, hit = hit, to2 = to2, to3 = to3, p0 = p0, d2 = d2,
+		obs = obs, pockets = pockets, detected = detected, diag = diag,
+	}
 
 	if hit and hit.ball and CFG.ObjPath then
 		local q = hit.ball.pos
@@ -477,56 +927,259 @@ local function predict(ctx, dir3)
 			for _, o in ipairs(obs) do
 				if o ~= hit.ball then others[#others + 1] = o end
 			end
-			hit.objSegs, hit.objHit = trace(q, n, others, 1, OBJ_LEN)
+			hit.objSegs, hit.objHit, hit.objNear = trace(q, n, others, CFG.ObjBounces, diag * 1.1)
 			local din = hit.dirIn
 			local tang = din - n * din:Dot(n)
 			if tang.Magnitude > 0.08 then
-				hit.cueSegs = trace(hit.ghost, tang.Unit, others, 1, CUE_LEN)
+				hit.cueSegs, hit.cueHit = trace(hit.ghost, tang.Unit, others, 1, diag * 0.5)
 			end
 		end
 	end
+
+	-- الحكم النهائي (للـ HUD والخريطة)
+	local V = { kind = "none" }
+	if hit then
+		if hit.pocket then
+			V.kind, V.pk, V.ratio = "scratch", hit.pk, hit.ratio
+		elseif hit.ball then
+			local bi = ballInfo(hit.ball.part)
+			V.kind, V.bi, V.label = "hit", bi, ballLabel(hit.ball.part, bi)
+			local oh = hit.objHit
+			if oh and oh.pocket then
+				V.kind = oh.sure and "pocket" or "edge"
+				V.pk, V.ratio = oh.pk, oh.ratio
+			elseif hit.objNear and hit.objNear < 1.6 then
+				V.close = true
+			end
+			if hit.cueHit and hit.cueHit.pocket then V.cueScratch = true end
+		end
+	end
+	pred.verdict = V
 	return pred
 end
 
 --=========================================================
--- الرسم
+-- الرسم ثلاثي الأبعاد
 --=========================================================
-local COL_MAIN = {
-	Color3.fromRGB(255, 255, 255), Color3.fromRGB(80, 230, 255), Color3.fromRGB(255, 235, 90),
-	Color3.fromRGB(255, 150, 60), Color3.fromRGB(255, 90, 200), Color3.fromRGB(120, 255, 120),
-	Color3.fromRGB(200, 200, 255),
-}
-local COL_OBJ = Color3.fromRGB(255, 160, 40)
-local COL_CUE = Color3.fromRGB(110, 190, 255)
-local COL_POCKET = Color3.fromRGB(60, 255, 120)
+local COL_RED = Color3.fromRGB(255, 70, 70)
+local COL_GREEN = Color3.fromRGB(60, 255, 120)
+local COL_AMBER = Color3.fromRGB(255, 200, 40)
+
+local function pushPath(to3, segs, col, thick, transp, stripe)
+	local lc, cs = lineCol(col)
+	for _, s in ipairs(segs) do
+		local a, b = to3(s.a), to3(s.b)
+		pushLine(a, b, lc, thick, transp, cs)
+		if stripe then pushLine(a, b, WHITE, math.max(1, thick - 2), 0.1, nil) end
+	end
+end
+
+local function bounceMarks(to3, segs, col, withEnd)
+	local r = CFG.BallR
+	for idx, s in ipairs(segs) do
+		if s.kind == "wall" then
+			drawCircle(to3(s.b), r * 0.9, col, 1.5, 0.1)
+		end
+		if withEnd and idx == #segs and s.kind ~= "pocket" then
+			drawCircle(to3(s.b), r, col, 2.5, 0)
+		end
+	end
+end
+
+local function pocketFx(pred, pk, col, text)
+	local p3 = pred.to3(pk.pos)
+	local pulse = 1 + 0.15 * math.sin(os.clock() * 7)
+	drawCircle(p3, pk.R * pulse, col, 3, 0)
+	drawCircle(p3, pk.R * 0.55, col, 2, 0.2)
+	tagWorld, tagText, tagCol = p3, text, col
+end
 
 local function render(pred)
 	local to3 = pred.to3
-	for _, s in ipairs(pred.segs) do
-		local col = COL_MAIN[math.min(s.i + 1, #COL_MAIN)]
-		drawLine(to3(s.a), to3(s.b), col, CFG.Thick, 0.05)
+	local V = pred.verdict
+
+	if CFG.ShowPockets then
+		for _, pk in ipairs(pred.pockets) do
+			drawCircle(to3(pk.pos), pk.R, WHITE, 1, 0.6)
+		end
 	end
+
+	-- مسار البيضاء (أبيض ، يخفت مع كل ارتداد)
+	for _, s in ipairs(pred.segs) do
+		local a, b = to3(s.a), to3(s.b)
+		pushLine(a, b, WHITE, CFG.Thick, math.min(0.5, 0.03 + 0.12 * s.i), BLACK)
+	end
+	bounceMarks(to3, pred.segs, WHITE, false)
+
 	local h = pred.hit
 	if not h then return end
+
 	if h.pocket then
-		drawCircle(to3(h.pocket), CFG.BallR * 1.8, COL_POCKET)
+		pocketFx(pred, h.pk, COL_RED, "⚠ فاول")
+		return
 	end
+
 	if h.ball then
-		if CFG.Ghost then drawCircle(to3(h.ghost), CFG.BallR, Color3.new(1, 1, 1)) end
-		if h.objSegs then
-			for _, s in ipairs(h.objSegs) do
-				drawLine(to3(s.a), to3(s.b), COL_OBJ, CFG.Thick, 0.1)
-			end
-			if h.objHit and h.objHit.pocket then
-				drawCircle(to3(h.objHit.pocket), CFG.BallR * 1.8, COL_POCKET)
-			end
-		end
+		local bi = ballInfo(h.ball.part)
+		if CFG.Ghost then drawCircle(to3(h.ghost), CFG.BallR, WHITE, 2, 0) end
 		if h.cueSegs then
 			for _, s in ipairs(h.cueSegs) do
-				drawLine(to3(s.a), to3(s.b), COL_CUE, math.max(2, CFG.Thick - 1), 0.15)
+				pushLine(to3(s.a), to3(s.b), WHITE, math.max(2, CFG.Thick - 1), 0.3, BLACK)
+			end
+			bounceMarks(to3, h.cueSegs, WHITE, false)
+		end
+		if h.objSegs then
+			pushPath(to3, h.objSegs, bi.col, CFG.Thick, 0.02, bi.stripe)
+			bounceMarks(to3, h.objSegs, (lineCol(bi.col)), true)
+			local oh = h.objHit
+			if oh and oh.ball and CFG.Ghost then
+				drawCircle(to3(oh.ghost), CFG.BallR, (lineCol(bi.col)), 1.5, 0.2)
+			end
+		end
+		if V.kind == "pocket" then
+			pocketFx(pred, V.pk, COL_GREEN, "✔ دخول")
+		elseif V.kind == "edge" then
+			pocketFx(pred, V.pk, COL_AMBER, "◐ حافة")
+		end
+		if V.cueScratch and h.cueHit and h.cueHit.pk then
+			pocketFx(pred, h.cueHit.pk, COL_RED, "⚠ فاول")
+		end
+	end
+end
+
+--=========================================================
+-- الخريطة العلوية
+--=========================================================
+local function mapSetup(cloth)
+	local hx, hz = cloth.Size.X / 2, cloth.Size.Z / 2
+	local k = (CFG.MapRot + ((hx < hz) and 1 or 0)) % 4
+	local ex, ez = hx, hz
+	if k % 2 == 1 then ex, ez = hz, hx end
+	local W = MAP_W[CFG.MapSize] or 230
+	local pad = 10
+	local scale = (W - 2 * pad) / (2 * ex)
+	local H = 2 * ez * scale + 2 * pad
+	local function map(v)
+		local x, z = v.X, v.Y
+		local rx, rz
+		if k == 0 then rx, rz = x, z
+		elseif k == 1 then rx, rz = -z, x
+		elseif k == 2 then rx, rz = -x, -z
+		else rx, rz = z, -x end
+		return W / 2 + rx * scale, H / 2 + rz * scale
+	end
+	return map, W, H, scale
+end
+
+local function mapPosition(W, H)
+	local p = CFG.MapPos
+	if p == 1 then return UDim2.new(1, -W - 8, 0, 80) end
+	if p == 2 then return UDim2.new(0, 64, 0, 80) end
+	if p == 3 then return UDim2.new(1, -W - 8, 1, -H - 8) end
+	return UDim2.new(0, 8, 1, -H - 8)
+end
+
+local function renderMap(ctx, pred)
+	if not CFG.MiniMap then
+		if mm.Visible then mm.Visible = false end
+		return
+	end
+	local map, W, H, scale = mapSetup(ctx.cloth)
+	mm.Visible = true
+	mm.Size = UDim2.fromOffset(W, H)
+	mm.Position = mapPosition(W, H)
+	mmN.l, mmN.d = 0, 0
+	local V = pred.verdict
+	local rr = math.max(3, CFG.BallR * scale)
+
+	for _, pk in ipairs(pred.pockets) do
+		local x, y = map(pk.pos)
+		local hl = (V.pk == pk)
+		local sc, sth
+		if hl then
+			sc = (V.kind == "pocket" and COL_GREEN) or (V.kind == "edge" and COL_AMBER) or COL_RED
+			sth = 3
+		end
+		mmDot(x, y, math.max(5, pk.R * scale * (hl and 0.9 or 0.6)), Color3.fromRGB(8, 8, 8), sc, sth, 0)
+	end
+
+	for _, o in ipairs(pred.obs) do
+		local x, y = map(o.pos)
+		local bi = ballInfo(o.part)
+		mmDot(x, y, rr, bi.col, WHITE, 1, 0)
+		if bi.stripe then mmDot(x, y, rr * 0.5, WHITE, nil, 0, 0) end
+	end
+
+	-- مسار البيضاء
+	for _, s in ipairs(pred.segs) do
+		local ax, ay = map(s.a)
+		local bx, by = map(s.b)
+		mmLine(ax, ay, bx, by, WHITE, 2, math.min(0.5, 0.05 + 0.12 * s.i))
+	end
+	local h = pred.hit
+	if h and h.ball then
+		local gx, gy = map(h.ghost)
+		mmDot(gx, gy, rr, nil, WHITE, 1.5, 1)
+		local bi = ballInfo(h.ball.part)
+		local lc = lineCol(bi.col)
+		if h.cueSegs then
+			for _, s in ipairs(h.cueSegs) do
+				local ax, ay = map(s.a)
+				local bx, by = map(s.b)
+				mmLine(ax, ay, bx, by, WHITE, 1.5, 0.35)
+			end
+		end
+		if h.objSegs then
+			for _, s in ipairs(h.objSegs) do
+				local ax, ay = map(s.a)
+				local bx, by = map(s.b)
+				mmLine(ax, ay, bx, by, lc, 3, 0)
+			end
+			local last = h.objSegs[#h.objSegs]
+			if last and last.kind ~= "pocket" then
+				local ex, ey = map(last.b)
+				mmDot(ex, ey, rr, nil, lc, 2, 1)
 			end
 		end
 	end
+	-- البيضاء
+	local cx, cy = map(pred.p0)
+	mmDot(cx, cy, rr, WHITE, BLACK, 1, 0)
+	mmFinish()
+end
+
+--=========================================================
+-- HUD
+--=========================================================
+local function renderHUD(pred)
+	if not CFG.HUD then
+		if hud.Visible then hud.Visible = false end
+		return
+	end
+	local V = pred.verdict
+	local text, bg
+	if V.kind == "scratch" then
+		text, bg = "⚠ تحذير: البيضاء ستدخل الجيب (فاول)", Color3.fromRGB(190, 45, 45)
+	elseif V.kind == "pocket" then
+		text, bg = "✔ الكرة " .. V.label .. " تدخل الجيب", Color3.fromRGB(28, 150, 78)
+	elseif V.kind == "edge" then
+		text, bg = "◐ الكرة " .. V.label .. " على حافة الجيب (محتمل)", Color3.fromRGB(190, 135, 20)
+	elseif V.kind == "hit" then
+		text = "✖ لن تدخل — تصطدم بالكرة " .. V.label .. (V.close and " (قريبة من جيب)" or "")
+		bg = Color3.fromRGB(38, 38, 46)
+	else
+		text, bg = "لا تلامس أي كرة", Color3.fromRGB(38, 38, 46)
+	end
+	if V.cueScratch then text = text .. "  ⚠ والبيضاء تدخل بعدها" end
+	hud.Text = text
+	hud.BackgroundColor3 = bg
+	hud.Visible = true
+end
+
+local function hideOverlays()
+	if hud.Visible then hud.Visible = false end
+	if mm.Visible then mm.Visible = false end
+	tag.Visible = false
 end
 
 --=========================================================
@@ -534,10 +1187,10 @@ end
 --=========================================================
 local DIAG = {
 	on = false, t0 = 0, busy = false, shots = 0, moving = false, stillT = 0,
-	remote = {}, hook = {}, trackTxt = {}, snap = nil, lastPredText = nil,
+	remote = {}, hook = {}, trackTxt = {}, lastPredText = nil,
 	lastCtx = nil, lastCtxT = 0, stickText = nil, lastP = nil, hooked = false,
 }
-local diagBtn -- يُنشأ مع الواجهة
+local diagBtn
 
 local function logRemote(store, name, a)
 	local lst = store[name]
@@ -556,9 +1209,9 @@ do
 	local names = { "AimBroadcast", "ShotResult", "ShotRejected", "TableState", "ShotFired",
 		"MatchAction", "MatchFeedback" }
 	for _, name in ipairs(names) do
-		local r = NET and NET:FindFirstChild(name)
-		if r and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) then
-			track(r.OnClientEvent:Connect(function(...)
+		local rm = NET and NET:FindFirstChild(name)
+		if rm and (rm:IsA("RemoteEvent") or rm:IsA("UnreliableRemoteEvent")) then
+			track(rm.OnClientEvent:Connect(function(...)
 				if not DIAG.on then return end
 				pcall(logRemote, DIAG.remote, name, table.pack(...))
 			end))
@@ -566,73 +1219,34 @@ do
 	end
 end
 
-local function installHook()
-	if not ALLOW_HOOK or DIAG.hooked then return end
-	if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function"
-		or typeof(checkcaller) ~= "function" then
-		return
-	end
-	local TRACK = { AimUpdate = true, ShotFired = true, MatchAction = true, RequestRerack = true }
-	local old
-	local ok = pcall(function()
-		old = hookmetamethod(game, "__namecall", function(self, ...)
-			if DIAG.on and not DIAG.busy then
-				local m = getnamecallmethod()
-				if m == "FireServer" then
-					DIAG.busy = true
-					pcall(function()
-						if checkcaller() then return end
-						local nm = self.Name
-						if TRACK[nm] then logRemote(DIAG.hook, nm, table.pack(...)) end
-					end)
-					DIAG.busy = false
-				end
-			end
-			return old(self, ...)
-		end)
-	end)
-	DIAG.hooked = ok
-end
-
 local function describePred(pred, how)
 	local parts = { "src=" .. tostring(how), "p0=" .. fmt2(pred.p0), "dir=" .. fmt2(pred.d2) }
 	for i, s in ipairs(pred.segs) do
-		parts[#parts + 1] = string.format("seg%d %s->%s", i - 1, fmt2(s.a), fmt2(s.b))
+		parts[#parts + 1] = string.format("seg%d %s %s->%s", i - 1, s.kind, fmt2(s.a), fmt2(s.b))
 	end
-	local h = pred.hit
-	if h then
-		if h.ball then
-			parts[#parts + 1] = "hit " .. h.ball.part.Name .. " ghost=" .. fmt2(h.ghost)
-		elseif h.pocket then
-			parts[#parts + 1] = "pocket@" .. fmt2(h.pocket)
-		end
-	end
+	parts[#parts + 1] = "verdict=" .. tostring(pred.verdict.kind) .. " " .. tostring(pred.verdict.label)
 	return table.concat(parts, " | ")
 end
 
 local function describeStick(stick, cuePos)
 	local L = {}
-	local okb, cf, size = pcall(stick.GetBoundingBox, stick)
 	L[#L + 1] = "stick: " .. stick:GetFullName() .. " (" .. stick.ClassName .. ")"
-	if okb then
-		L[#L + 1] = "  bbox " .. sum(cf) .. " size " .. sum(size)
-		L[#L + 1] = "  bbox center minus cue ball: " .. sum(cf.Position - cuePos)
-	end
-	local d = stickDir(stick, cuePos)
-	L[#L + 1] = "  computed dir: " .. (d and sum(d) or "nil")
+	local h, cen, ratio = stickAxis(stick)
+	L[#L + 1] = "  axis: " .. (h and sum(h) or "nil") .. " center-cue: " .. (cen and sum(cen - cuePos) or "nil")
+		.. " elong: " .. tostring(ratio)
 	local n = 0
 	for _, p in ipairs(stick:GetDescendants()) do
 		if p:IsA("BasePart") then
 			n = n + 1
-			if n > 40 then L[#L + 1] = "  ..." break end
-			L[#L + 1] = string.format("  %s (%s) size=%s off=%s look=%s tr=%.2f", p.Name, p.ClassName,
-				sum(p.Size), sum(p.Position - cuePos), sum(p.CFrame.LookVector), p.Transparency)
+			if n > 30 then L[#L + 1] = "  ..." break end
+			L[#L + 1] = string.format("  %s (%s) size=%s off=%s tr=%.2f", p.Name, p.ClassName,
+				sum(p.Size), sum(p.Position - cuePos), p.Transparency)
 		end
 	end
 	return table.concat(L, "\n")
 end
 
-local function diagTick(ctx, pred, how, dt)
+local function diagTick(ctx, pred, how)
 	DIAG.lastCtx, DIAG.lastCtxT = ctx, os.clock()
 	if ctx.stick and not DIAG.stickText then
 		local ok, txt = pcall(describeStick, ctx.stick, ctx.cue.Position)
@@ -671,16 +1285,18 @@ local function finishDiag()
 	DIAG.on = false
 	local L = {}
 	local function add(s) L[#L + 1] = s end
-	add("=== C8 AIMLINE DIAG v1.1 ===")
+	add("=== C8 AIMLINE DIAG v2.0 ===")
 	local exec = "?"
 	if typeof(identifyexecutor) == "function" then
 		local ok, n = pcall(identifyexecutor)
 		if ok then exec = tostring(n) end
 	end
 	add(string.format("PlaceId=%s | exec=%s | shots recorded=%d", tostring(game.PlaceId), exec, DIAG.shots))
-	add(string.format("CFG: bounces=%d source=%s cushion=%.2f ballR=%.2f maxLen=%d pockets=%s ghost=%s obj=%s",
-		CFG.Bounces, SOURCES[CFG.Source], CFG.Cushion, CFG.BallR, CFG.MaxLen, tostring(CFG.Pockets),
-		tostring(CFG.Ghost), tostring(CFG.ObjPath)))
+	add(string.format("CFG: bounces=%d obj=%d source=%s cushion=%.2f ballR=%.2f pocketScale=%.2f",
+		CFG.Bounces, CFG.ObjBounces, SOURCES[CFG.Source], CFG.Cushion, CFG.BallR, CFG.PocketScale))
+	local sc = {}
+	for _, s in ipairs(stickCands) do sc[#sc + 1] = s:GetFullName() end
+	add("stick candidates: " .. (#sc > 0 and table.concat(sc, " ; ") or "NONE"))
 
 	local ctx = DIAG.lastCtx
 	if ctx and ctx.cloth and ctx.cloth.Parent then
@@ -692,10 +1308,19 @@ local function finishDiag()
 			for _, b in ipairs(ctx.folder:GetChildren()) do
 				if b:IsA("BasePart") then
 					local d = b.Position - origin
-					bl[#bl + 1] = string.format("%s(%.2f,%.2f)", b.Name, d:Dot(ux), d:Dot(uz))
+					local bi = ballInfo(b)
+					bl[#bl + 1] = string.format("%s(%.2f,%.2f)#%s", b.Name, d:Dot(ux), d:Dot(uz), tostring(bi.num))
 				end
 			end
 			add("balls (table-local x,z): " .. table.concat(bl, " "))
+		end
+		local det = detCache[ctx.tbl]
+		if det then
+			local pl = {}
+			for _, q in ipairs(det) do pl[#pl + 1] = fmt2(q) end
+			add("pockets DETECTED: " .. table.concat(pl, " "))
+		else
+			add("pockets: ESTIMATED (no pocket parts found)")
 		end
 		local tc, n = {}, 0
 		for _, c in ipairs(ctx.tbl:GetDescendants()) do
@@ -709,7 +1334,7 @@ local function finishDiag()
 		end
 		add("table parts: " .. table.concat(tc, " ; "))
 	else
-		add("no table context was captured (put the cue stick near your table while recording)")
+		add("no table context captured")
 	end
 	add("")
 	add(DIAG.stickText or "no cue stick captured")
@@ -720,20 +1345,13 @@ local function finishDiag()
 		for _, s in ipairs(l.first) do add("  first: " .. s) end
 		for _, s in ipairs(l.last) do add("  last : " .. s) end
 	end
-	add("--- FireServer (client -> server) ---")
-	if not DIAG.hooked then add("(hook disabled)") end
-	for name, l in pairs(DIAG.hook) do
-		add(string.format("[%s] n=%d", name, l.n))
-		for _, s in ipairs(l.first) do add("  first: " .. s) end
-		for _, s in ipairs(l.last) do add("  last : " .. s) end
-	end
 	add("")
 	add("--- cue ball real path (t x z, table-local) ---")
 	local tt = DIAG.trackTxt
-	local step = math.max(1, math.ceil(#tt / 320))
+	local stp = math.max(1, math.ceil(#tt / 320))
 	for i = 1, #tt do
 		local s = tt[i]
-		if s:sub(1, 3) == "---" or (i % step == 0) then add(s) end
+		if s:sub(1, 3) == "---" or (i % stp == 0) then add(s) end
 	end
 	add("=== END ===")
 
@@ -757,8 +1375,7 @@ local function startDiag()
 	DIAG.t0 = os.clock()
 	DIAG.remote, DIAG.hook, DIAG.trackTxt = {}, {}, {}
 	DIAG.shots, DIAG.moving, DIAG.stillT, DIAG.lastP = 0, false, 0, nil
-	DIAG.stickText, DIAG.snap = nil, nil
-	installHook()
+	DIAG.stickText = nil
 	task.spawn(function()
 		local total = 25
 		while Running and DIAG.on and (os.clock() - DIAG.t0) < total do
@@ -773,16 +1390,10 @@ local function startDiag()
 end
 
 --=========================================================
--- القائمة الصغيرة
+-- القائمة
 --=========================================================
 local ROW_BG = Color3.fromRGB(34, 34, 40)
 local ACCENT = Color3.fromRGB(0, 180, 160)
-
-local function corner(o, r)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, r)
-	c.Parent = o
-end
 
 local function makeDraggable(handle, target, onTap)
 	local startPos, startUdim, moved, active
@@ -831,9 +1442,8 @@ do
 	s.Parent = toggleBtn
 end
 
--- حالة صغيرة تحت الزر (تظهر دائماً)
 local miniLbl = Instance.new("TextLabel")
-miniLbl.Size = UDim2.fromOffset(170, 14)
+miniLbl.Size = UDim2.fromOffset(190, 14)
 miniLbl.Position = UDim2.new(0, 0, 1, 3)
 miniLbl.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
 miniLbl.BackgroundTransparency = 0.35
@@ -847,9 +1457,12 @@ miniLbl.ZIndex = 20
 miniLbl.Parent = toggleBtn
 corner(miniLbl, 4)
 
-local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 250, 0, 0)
-panel.AutomaticSize = Enum.AutomaticSize.Y
+local panel = Instance.new("ScrollingFrame")
+panel.Size = UDim2.fromOffset(256, 380)
+panel.CanvasSize = UDim2.new(0, 0, 0, 0)
+panel.AutomaticCanvasSize = Enum.AutomaticSize.Y
+panel.ScrollBarThickness = 4
+panel.ScrollingDirection = Enum.ScrollingDirection.Y
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 panel.BackgroundTransparency = 0.05
 panel.BorderSizePixel = 0
@@ -869,12 +1482,12 @@ do
 	lay.Parent = panel
 	local pad = Instance.new("UIPadding")
 	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 6), UDim.new(0, 6)
-	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 8)
 	pad.Parent = panel
 end
 
 local statusLbl = Instance.new("TextLabel")
-statusLbl.Size = UDim2.new(1, 0, 0, 30)
+statusLbl.Size = UDim2.new(1, 0, 0, 44)
 statusLbl.BackgroundTransparency = 1
 statusLbl.TextColor3 = Color3.fromRGB(150, 220, 255)
 statusLbl.Font = Enum.Font.Code
@@ -908,24 +1521,13 @@ local function addRow(getText, onClick, noRefresh)
 	return b
 end
 
-local function onoff(v) return v and "ON" or "OFF" end
-
-addRow(function() return "الخط: " .. onoff(CFG.Enabled) end, function() CFG.Enabled = not CFG.Enabled end)
-addRow(function() return "الارتدادات: " .. CFG.Bounces end, function() CFG.Bounces = CFG.Bounces % 6 + 1 end)
-addRow(function() return "مصدر الاتجاه: " .. SOURCES[CFG.Source] end, function() CFG.Source = CFG.Source % #SOURCES + 1 end)
-addRow(function() return "كرة شبحية (Ghost): " .. onoff(CFG.Ghost) end, function() CFG.Ghost = not CFG.Ghost end)
-addRow(function() return "مسار الكرة المصدومة: " .. onoff(CFG.ObjPath) end, function() CFG.ObjPath = not CFG.ObjPath end)
-addRow(function() return "الفتحات: " .. onoff(CFG.Pockets) end, function() CFG.Pockets = not CFG.Pockets end)
-
--- هامش الجدار (Cushion) مع - / +
-do
+local function addStepper(getText, onMinus, onPlus)
 	local holder = Instance.new("Frame")
 	holder.Size = UDim2.new(1, 0, 0, 28)
 	holder.BackgroundColor3 = ROW_BG
 	holder.ZIndex = 21
 	holder.Parent = panel
 	corner(holder, 6)
-
 	local lbl = Instance.new("TextLabel")
 	lbl.Size = UDim2.new(1, -80, 1, 0)
 	lbl.Position = UDim2.new(0, 8, 0, 0)
@@ -936,17 +1538,15 @@ do
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	lbl.ZIndex = 22
 	lbl.Parent = holder
-
-	local function refresh() lbl.Text = string.format("هامش الجدار: %.2f", CFG.Cushion) end
+	local function refresh() lbl.Text = getText() end
 	refresh()
 	refreshers[#refreshers + 1] = refresh
-
-	local function mk(text, x, delta)
+	local function mk(text, x, fn)
 		local b = Instance.new("TextButton")
 		b.Size = UDim2.new(0, 32, 0, 22)
 		b.Position = UDim2.new(1, x, 0.5, -11)
 		b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
-		b.TextColor3 = Color3.new(1, 1, 1)
+		b.TextColor3 = WHITE
 		b.Font = Enum.Font.GothamBold
 		b.TextSize = 14
 		b.Text = text
@@ -954,13 +1554,36 @@ do
 		b.Parent = holder
 		corner(b, 5)
 		b.MouseButton1Click:Connect(function()
-			CFG.Cushion = math.clamp(math.floor((CFG.Cushion + delta) * 100 + 0.5) / 100, 0, 1)
+			fn()
 			refresh()
 		end)
 	end
-	mk("-", -72, -0.02)
-	mk("+", -36, 0.02)
+	mk("-", -72, onMinus)
+	mk("+", -36, onPlus)
 end
+
+local function onoff(v) return v and "ON" or "OFF" end
+local function round2(v) return math.floor(v * 100 + 0.5) / 100 end
+
+addRow(function() return "الخط: " .. onoff(CFG.Enabled) end, function() CFG.Enabled = not CFG.Enabled end)
+addRow(function() return "ارتدادات البيضاء: " .. CFG.Bounces end, function() CFG.Bounces = CFG.Bounces % 6 + 1 end)
+addRow(function() return "ارتدادات الكرة المصدومة: " .. CFG.ObjBounces end, function() CFG.ObjBounces = (CFG.ObjBounces + 1) % 4 end)
+addRow(function() return "مصدر الاتجاه: " .. SOURCES[CFG.Source] end, function() CFG.Source = CFG.Source % #SOURCES + 1 end)
+addRow(function() return "كرة شبحية: " .. onoff(CFG.Ghost) end, function() CFG.Ghost = not CFG.Ghost end)
+addRow(function() return "مسار الكرة المصدومة: " .. onoff(CFG.ObjPath) end, function() CFG.ObjPath = not CFG.ObjPath end)
+addRow(function() return "كشف دخول الجيب: " .. onoff(CFG.Pockets) end, function() CFG.Pockets = not CFG.Pockets end)
+addRow(function() return "إظهار حلقات الفتحات: " .. onoff(CFG.ShowPockets) end, function() CFG.ShowPockets = not CFG.ShowPockets end)
+addStepper(function() return string.format("حجم الفتحة: x%.1f", CFG.PocketScale) end,
+	function() CFG.PocketScale = math.clamp(round2(CFG.PocketScale - 0.1), 0.4, 2) end,
+	function() CFG.PocketScale = math.clamp(round2(CFG.PocketScale + 0.1), 0.4, 2) end)
+addRow(function() return "الخريطة العلوية: " .. onoff(CFG.MiniMap) end, function() CFG.MiniMap = not CFG.MiniMap end)
+addRow(function() return "مكان الخريطة: " .. CFG.MapPos .. "/4" end, function() CFG.MapPos = CFG.MapPos % 4 + 1 end)
+addRow(function() return "حجم الخريطة: " .. CFG.MapSize .. "/3" end, function() CFG.MapSize = CFG.MapSize % 3 + 1 end)
+addRow(function() return "تدوير الخريطة: " .. (CFG.MapRot * 90) .. "°" end, function() CFG.MapRot = (CFG.MapRot + 1) % 4 end)
+addRow(function() return "لوحة النتيجة (HUD): " .. onoff(CFG.HUD) end, function() CFG.HUD = not CFG.HUD end)
+addStepper(function() return string.format("هامش الجدار: %.2f", CFG.Cushion) end,
+	function() CFG.Cushion = math.clamp(round2(CFG.Cushion - 0.02), 0, 1) end,
+	function() CFG.Cushion = math.clamp(round2(CFG.Cushion + 0.02), 0, 1) end)
 
 local testRow = addRow(function() return "اختبار الرسم (3 ثوانٍ)" end, function()
 	testUntil = os.clock() + 3
@@ -979,10 +1602,12 @@ local function openPanel(open)
 	panel.Visible = open
 	if open then
 		local vp = gui.AbsoluteSize
+		local h = math.clamp(vp.Y - 20, 150, 400)
+		panel.Size = UDim2.fromOffset(256, h)
 		local bp = toggleBtn.AbsolutePosition
 		local px = bp.X + 46
-		if px + 256 > vp.X then px = bp.X - 256 end
-		local py = math.clamp(bp.Y, 4, math.max(4, vp.Y - 360))
+		if px + 262 > vp.X then px = bp.X - 262 end
+		local py = math.clamp(bp.Y, 4, math.max(4, vp.Y - h - 4))
 		panel.Position = UDim2.fromOffset(math.max(4, px), py)
 		for _, fn in ipairs(refreshers) do fn() end
 	end
@@ -999,19 +1624,20 @@ local function setStatus(txt, dt, short)
 	if statusT >= 0.25 then
 		statusT = 0
 		statusLbl.Text = txt
-		miniLbl.Text = " " .. (short or txt):sub(1, 34)
+		miniLbl.Text = " " .. (short or txt):sub(1, 40)
 	end
 end
 
 local function step(dt)
 	if not CFG.Enabled then
+		hideOverlays()
 		setStatus("الخط مُطفأ", dt)
 		return
 	end
 	local ctx, why = pickContext()
 	if not ctx then
+		hideOverlays()
 		setStatus(tostring(why), dt, "✖ " .. tostring(why))
-		-- أثناء تسجيل DIAG: نكمل تتبع الكرة حتى لو اختفت العصا بعد الرمية
 		if DIAG.on and DIAG.lastCtx and DIAG.lastCtx.cue and DIAG.lastCtx.cue.Parent
 			and (os.clock() - DIAG.lastCtxT) < 15 then
 			diagTrack(DIAG.lastCtx, dt)
@@ -1020,21 +1646,28 @@ local function step(dt)
 	end
 	local dir3, how = aimDirection(ctx)
 	if not dir3 then
+		hideOverlays()
 		setStatus("لا يمكن تحديد الاتجاه", dt)
 		return
 	end
 	local pred = predict(ctx, dir3)
 	if not pred then
+		hideOverlays()
 		setStatus("فشل حساب الطاولة", dt)
 		return
 	end
 	render(pred)
-	local src = how .. (ctx.fallback and " (بدل العصا)" or "")
-	setStatus(string.format("طاولة %s | %s | ارتداد %d | مقاطع %d", tostring(ctx.num), src, CFG.Bounces, #pred.segs),
-		dt, "✔ " .. src)
+	renderMap(ctx, pred)
+	renderHUD(pred)
+
+	local src = how
+	if ctx.stick then src = how .. ":" .. ctx.stick.Name end
+	if ctx.fallback and how:sub(1, 6) == "camera" then src = src .. " (العصا غير موجودة)" end
+	setStatus(string.format("طاولة %s | %s | فتحات %s | مقاطع %d", tostring(ctx.num), src,
+		pred.detected and "مكتشفة" or "تقدير", #pred.segs), dt, "✔ " .. src)
 	if DIAG.on then
 		diagTrack(ctx, dt)
-		diagTick(ctx, pred, how, dt)
+		diagTick(ctx, pred, how)
 	end
 end
 
@@ -1043,13 +1676,30 @@ RunService:BindToRenderStep(BIND, Enum.RenderPriority.Last.Value, function(dt)
 	Camera = workspace.CurrentCamera
 	if not Camera then return end
 	drawn.l, drawn.c = 0, 0
+	cmd.n = 0
+	tagWorld = nil
 	pcall(drawTest)
 	local ok, err = pcall(step, dt)
 	if not ok and not errShown then
 		errShown = true
 		warn("[C8AimLine] خطأ: " .. tostring(err))
 		statusLbl.Text = "خطأ: " .. tostring(err):sub(1, 90)
-		miniLbl.Text = " خطأ: " .. tostring(err):sub(1, 28)
+		miniLbl.Text = " خطأ: " .. tostring(err):sub(1, 30)
+	end
+	pcall(flushLines)
+	if tagWorld then
+		local cf = Camera.CFrame
+		if -(cf:PointToObjectSpace(tagWorld)).Z > NEAR then
+			local p = Camera:WorldToViewportPoint(tagWorld)
+			tag.Position = UDim2.fromOffset(p.X, p.Y - 26)
+			tag.Text = tagText or ""
+			tag.TextColor3 = tagCol or WHITE
+			tag.Visible = true
+		else
+			tag.Visible = false
+		end
+	else
+		tag.Visible = false
 	end
 	endFrame()
 end)
@@ -1069,4 +1719,4 @@ env.C8Line_Kill = function()
 	print("🎱 C8 AimLine closed")
 end
 
-print("🎱 Crazy8 AimLine V1.1 جاهز — اضغط زر 🎱 لفتح القائمة")
+print("🎱 Crazy8 AimLine V2.0 جاهز — اضغط زر 🎱 لفتح القائمة")
