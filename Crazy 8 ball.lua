@@ -1894,3 +1894,543 @@ local function hideOverlays()
 	end
 	if mm.Visible then mm.Visible = false end
 end
+--=========================================================
+-- ✂️ الجزء الثاني (Part 2) — يُلصق/يُحمَّل مباشرة بعد hideOverlays()
+-- يحتوي: الحلقة الرئيسية + القائمة + قوة السحب الحية + DIAG + الإغلاق
+-- (يستخدم نفس المتغيرات المحلية للجزء الأول لأنه يُدمج معه في ملف واحد)
+--=========================================================
+local X = {
+	status = "", statusT = 0, errShown = false, hooked = false,
+	diag = { on = false, t0 = 0, remote = {}, hook = {}, trk = {}, shots = 0,
+		moving = false, stillT = 0, lastP = nil, lastCtx = nil, lastPred = nil, lastPull = nil },
+	TRACK_FIRE = { AimUpdate = true, ShotFired = true, MatchAction = true, SnapshotRequest = true },
+}
+
+if not (CFG and pickContext and aimDirection and predict and render and renderMap
+	and renderHUD and hideOverlays and projectAll and hookCamera) then
+	error("Crazy8 Part2: الجزء الأول ناقص (لم أجد الدوال الأساسية)")
+end
+
+CFG.ShowStatus = true
+
+--=========================================================
+-- لافتة الحالة الصغيرة (تظهر مثل "stick+cal:CueStick")
+--=========================================================
+do
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.fromOffset(190, 20)
+	l.Position = UDim2.fromOffset(60, 126)
+	l.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+	l.BackgroundTransparency = 0.35
+	l.BorderSizePixel = 0
+	l.TextColor3 = Color3.fromRGB(190, 225, 255)
+	l.Font = Enum.Font.Code
+	l.TextSize = 11
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.Text = ""
+	l.Visible = false
+	l.ZIndex = 8
+	l.Parent = gui
+	corner(l, 5)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 6)
+	pad.Parent = l
+	X.statusLbl = l
+end
+
+function X.setStatus(txt, dt)
+	X.statusT = X.statusT + dt
+	if X.statusT < 0.2 then return end
+	X.statusT = 0
+	local l = X.statusLbl
+	if not CFG.ShowStatus then
+		if l.Visible then l.Visible = false end
+		return
+	end
+	if X.status ~= txt then
+		X.status = txt
+		l.Text = txt
+	end
+	if not l.Visible then l.Visible = true end
+end
+
+--=========================================================
+-- Hook (قوة السحب الحية + زاوية التصويب الحقيقية من AimUpdate)
+-- AimUpdate = (tableId, angle, 1, 18, pull[0..1]) كما ظهر في فحصك
+--=========================================================
+function X.logEv(store, name, a)
+	local lst = store[name]
+	if not lst then
+		lst = { n = 0, first = {}, last = {} }
+		store[name] = lst
+	end
+	lst.n = lst.n + 1
+	local parts = {}
+	for i = 1, math.min(a.n or #a, 8) do parts[#parts + 1] = sum(a[i]) end
+	local line = string.format("%.2fs (%s)", os.clock() - X.diag.t0, table.concat(parts, " ; "))
+	if #lst.first < 4 then lst.first[#lst.first + 1] = line end
+	lst.last[#lst.last + 1] = line
+	if #lst.last > 3 then table.remove(lst.last, 1) end
+end
+
+function X.onFire(self, a)
+	if typeof(self) ~= "Instance" then return end
+	local nm = self.Name
+	if nm == "AimUpdate" then
+		local tid, ang, pull = tonumber(a[1]), tonumber(a[2]), tonumber(a[5])
+		if pull then
+			PULL.power, PULL.t = pull, os.clock()
+		end
+		if tid and ang and netAim then
+			local prev = netAim[tid]
+			netAim[tid] = { ang = ang, uid = LP.UserId, t = os.clock(), seq = (prev and prev.seq or 0) + 1 }
+		end
+	elseif nm == "ShotFired" then
+		X.diag.lastPull = PULL.power
+	end
+	if X.diag.on and X.TRACK_FIRE[nm] then X.logEv(X.diag.hook, nm, a) end
+end
+
+function X.installHook()
+	if X.hooked then return end
+	if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then return end
+	local old
+	local ok = pcall(function()
+		old = hookmetamethod(game, "__namecall", function(self, ...)
+			if Running and getnamecallmethod() == "FireServer" then
+				local __a = table.pack(...)   -- ... يُلتقط هنا (داخل الدالة التي تملكه)
+				pcall(X.onFire, self, __a)
+			end
+			return old(self, ...)
+		end)
+	end)
+	X.hooked = ok
+end
+X.installHook()
+
+-- أحداث السيرفر (للتقرير فقط)
+do
+	local NET = RS:FindFirstChild("Net")
+	for _, name in ipairs({ "AimBroadcast", "ShotResult", "ShotRejected", "TableState", "ShotFired", "MatchFeedback" }) do
+		local r = NET and NET:FindFirstChild(name)
+		if r and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) then
+			track(r.OnClientEvent:Connect(function(...)
+				if X.diag.on then pcall(X.logEv, X.diag.remote, name, table.pack(...)) end
+			end))
+		end
+	end
+end
+
+--=========================================================
+-- DIAG: تسجيل 25 ثانية (مسار البيضاء الحقيقي + القوة + الأحداث)
+--=========================================================
+function X.describePred(pred, how)
+	local parts = { "src=" .. tostring(how), "p0=" .. fmt2(pred.p0), "dir=" .. fmt2(pred.d2) }
+	for i, s in ipairs(pred.segs) do
+		parts[#parts + 1] = string.format("seg%d %s->%s", i - 1, fmt2(s.a), fmt2(s.b))
+	end
+	local h = pred.hit
+	if h then
+		if h.ball then
+			parts[#parts + 1] = "hit " .. h.ball.part.Name .. " ghost=" .. fmt2(h.ghost)
+		elseif h.pocket then
+			parts[#parts + 1] = "pocket@" .. fmt2(h.pocket)
+		elseif h.jaw then
+			parts[#parts + 1] = "jaw"
+		end
+	end
+	return table.concat(parts, " | ")
+end
+
+function X.diagTrack(ctx, dt)
+	local d = X.diag
+	local origin, ux, uz = frameOf(ctx.cloth)
+	if not origin then return end
+	local dv = ctx.cue.Position - origin
+	local p = Vector2.new(dv:Dot(ux), dv:Dot(uz))
+	local last = d.lastP
+	if last then
+		if (p - last).Magnitude > 0.01 then
+			if not d.moving then
+				d.moving = true
+				d.shots = d.shots + 1
+				d.trk[#d.trk + 1] = string.format("--- shot %d starts | pull=%s | aim before shot: %s",
+					d.shots, tostring(d.lastPull), tostring(d.lastPred))
+			end
+			d.stillT = 0
+			if #d.trk < 1500 then
+				d.trk[#d.trk + 1] = string.format("%.2f %.3f %.3f", os.clock() - d.t0, p.X, p.Y)
+			end
+		else
+			d.stillT = d.stillT + dt
+			if d.moving and d.stillT > 0.6 then d.moving = false end
+		end
+	end
+	d.lastP = p
+end
+
+function X.finishDiag()
+	local d = X.diag
+	d.on = false
+	local L = {}
+	local function add(s) L[#L + 1] = s end
+	add("=== C8 DIAG (part2) ===")
+	add(string.format("shots recorded=%d | hook=%s | CFG: bounces=%d source=%s cushion=%.2f pockets=%s",
+		d.shots, tostring(X.hooked), CFG.Bounces, tostring(SOURCES[CFG.Source]), CFG.Cushion, tostring(CFG.Pockets)))
+	local ctx = d.lastCtx
+	if ctx and ctx.cloth and ctx.cloth.Parent then
+		local origin, ux, uz = frameOf(ctx.cloth)
+		add(string.format("table %s | cloth pos=%s size=%s", tostring(ctx.num), sum(ctx.cloth.Position), sum(ctx.cloth.Size)))
+		if origin then
+			add(string.format("axes: ux=(%.3f, %.3f) uz=(%.3f, %.3f)", ux.X, ux.Z, uz.X, uz.Z))
+			local bl = {}
+			for _, b in ipairs(ctx.folder:GetChildren()) do
+				if b:IsA("BasePart") then
+					local dv = b.Position - origin
+					bl[#bl + 1] = string.format("%s(%.2f,%.2f)", b.Name, dv:Dot(ux), dv:Dot(uz))
+				end
+			end
+			add("balls (table-local): " .. table.concat(bl, " "))
+		end
+	else
+		add("no table context captured")
+	end
+	add("--- remotes (server -> client) ---")
+	for name, l in pairs(d.remote) do
+		add(string.format("[%s] n=%d", name, l.n))
+		for _, s in ipairs(l.first) do add("  first: " .. s) end
+		for _, s in ipairs(l.last) do add("  last : " .. s) end
+	end
+	add("--- FireServer (client -> server) ---")
+	for name, l in pairs(d.hook) do
+		add(string.format("[%s] n=%d", name, l.n))
+		for _, s in ipairs(l.first) do add("  first: " .. s) end
+		for _, s in ipairs(l.last) do add("  last : " .. s) end
+	end
+	add("--- cue ball real path (t x z, table-local) ---")
+	local tt = d.trk
+	local step = math.max(1, math.ceil(#tt / 320))
+	for i = 1, #tt do
+		local s = tt[i]
+		if s:sub(1, 3) == "---" or (i % step == 0) then add(s) end
+	end
+	add("=== END ===")
+	local text = table.concat(L, "\n")
+	for i = 1, #text, 3000 do print(text:sub(i, i + 2999)) end
+	local clip = setclipboard or toclipboard
+	local copied = false
+	if clip then copied = (pcall(clip, text)) end
+	if typeof(writefile) == "function" then pcall(writefile, "crazy8_diag_part2.txt", text) end
+	if X.diagBtn then
+		X.diagBtn.Text = copied and "  DIAG: تم النسخ ✔ (الصقه لي)" or "  DIAG: انتهى (انظر الـ Console)"
+	end
+end
+
+function X.startDiag()
+	local d = X.diag
+	if d.on then
+		X.finishDiag()
+		return
+	end
+	d.on, d.t0 = true, os.clock()
+	d.remote, d.hook, d.trk = {}, {}, {}
+	d.shots, d.moving, d.stillT, d.lastP, d.lastPull = 0, false, 0, nil, nil
+	task.spawn(function()
+		local total = 25
+		while Running and d.on and (os.clock() - d.t0) < total do
+			if X.diagBtn then
+				X.diagBtn.Text = string.format("  REC %ds: ارمِ رمية/رميتين (اضغط للإنهاء)",
+					math.ceil(total - (os.clock() - d.t0)))
+			end
+			task.wait(0.4)
+		end
+		if Running and d.on then X.finishDiag() end
+	end)
+end
+
+--=========================================================
+-- الخطوة الرئيسية
+--=========================================================
+function X.step(dt)
+	wl.n, wc.n = 0, 0
+	tagWorld = nil
+
+	-- القوة الحية: تُخفى إذا قديمة أو صفر
+	if PULL.power and (os.clock() - (PULL.t or 0) > 0.7 or PULL.power < 0.01) then
+		PULL.power = nil
+	end
+
+	if not CFG.Enabled then
+		hideOverlays()
+		X.setStatus("الخط مُطفأ", dt)
+		return
+	end
+	local ctx, why = pickContext()
+	if not ctx then
+		hideOverlays()
+		X.setStatus(tostring(why), dt)
+		local d = X.diag
+		if d.on and d.lastCtx and d.lastCtx.cue and d.lastCtx.cue.Parent then
+			X.diagTrack(d.lastCtx, dt) -- نتابع الكرة بعد الرمية حتى لو اختفت العصا
+		end
+		return
+	end
+	local dir3, how = aimDirection(ctx)
+	if not dir3 then
+		hideOverlays()
+		X.setStatus("لا يمكن تحديد الاتجاه", dt)
+		return
+	end
+	local pred = predict(ctx, dir3)
+	if not pred then
+		hideOverlays()
+		X.setStatus("فشل حساب الطاولة", dt)
+		return
+	end
+	render(pred)
+	renderMap(ctx, pred)
+	renderHUD(pred)
+	X.setStatus(how .. ":" .. (ctx.stick and ctx.stick.Name or "-"), dt)
+
+	local d = X.diag
+	if d.on then
+		d.lastCtx = ctx
+		d.lastPred = X.describePred(pred, how)
+		X.diagTrack(ctx, dt)
+	end
+end
+
+--=========================================================
+-- القائمة (زر 🎱 صغير + لوحة قابلة للتمرير)
+--=========================================================
+do
+	local ROW_BG = Color3.fromRGB(34, 34, 40)
+	local ACCENT = Color3.fromRGB(0, 180, 160)
+
+	local function makeDraggable(handle, target, onTap)
+		local startPos, startUdim, moved, active
+		handle.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				active, startPos, startUdim, moved = i, i.Position, target.Position, false
+			end
+		end)
+		track(UIS.InputChanged:Connect(function(i)
+			if not active then return end
+			local same = (i == active) or (active.UserInputType == Enum.UserInputType.MouseButton1
+				and i.UserInputType == Enum.UserInputType.MouseMovement)
+			if same then
+				local dv = i.Position - startPos
+				if dv.Magnitude > 8 then moved = true end
+				if moved then
+					target.Position = UDim2.fromOffset(startUdim.X.Offset + dv.X, startUdim.Y.Offset + dv.Y)
+				end
+			end
+		end))
+		track(UIS.InputEnded:Connect(function(i)
+			if active and i == active then
+				if not moved and onTap then onTap() end
+				active = nil
+			end
+		end))
+	end
+
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Size = UDim2.fromOffset(40, 40)
+	toggleBtn.Position = UDim2.fromOffset(10, 150)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+	toggleBtn.BackgroundTransparency = 0.15
+	toggleBtn.Text = "🎱"
+	toggleBtn.TextSize = 20
+	toggleBtn.AutoButtonColor = false
+	toggleBtn.ZIndex = 20
+	toggleBtn.Parent = gui
+	corner(toggleBtn, 10)
+	local ts = Instance.new("UIStroke")
+	ts.Color = ACCENT
+	ts.Thickness = 1.5
+	ts.Parent = toggleBtn
+
+	local panel = Instance.new("ScrollingFrame")
+	panel.Size = UDim2.fromOffset(270, 320)
+	panel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+	panel.BackgroundTransparency = 0.05
+	panel.BorderSizePixel = 0
+	panel.ScrollBarThickness = 4
+	panel.CanvasSize = UDim2.new(0, 0, 0, 0)
+	panel.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	panel.Visible = false
+	panel.Active = true
+	panel.ZIndex = 20
+	panel.Parent = gui
+	corner(panel, 10)
+	local ps = Instance.new("UIStroke")
+	ps.Color = ACCENT
+	ps.Thickness = 1.5
+	ps.Parent = panel
+	local lay = Instance.new("UIListLayout")
+	lay.Padding = UDim.new(0, 4)
+	lay.SortOrder = Enum.SortOrder.LayoutOrder
+	lay.Parent = panel
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 6), UDim.new(0, 6)
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+	pad.Parent = panel
+
+	local refreshers = {}
+	local function addRow(getText, onClick, noRefresh)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -4, 0, 28)
+		b.BackgroundColor3 = ROW_BG
+		b.TextColor3 = Color3.fromRGB(235, 235, 240)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.ZIndex = 21
+		b.Parent = panel
+		corner(b, 6)
+		local function refresh() b.Text = "  " .. getText() end
+		b.MouseButton1Click:Connect(function()
+			onClick()
+			if not noRefresh then refresh() end
+		end)
+		refresh()
+		if not noRefresh then refreshers[#refreshers + 1] = refresh end
+		return b
+	end
+
+	local function addStepper(getText, onDelta)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, -4, 0, 28)
+		holder.BackgroundColor3 = ROW_BG
+		holder.ZIndex = 21
+		holder.Parent = panel
+		corner(holder, 6)
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -80, 1, 0)
+		lbl.Position = UDim2.new(0, 8, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+		lbl.Font = Enum.Font.GothamBold
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.ZIndex = 22
+		lbl.Parent = holder
+		local function refresh() lbl.Text = getText() end
+		refresh()
+		refreshers[#refreshers + 1] = refresh
+		local function mk(text, x, sign)
+			local b = Instance.new("TextButton")
+			b.Size = UDim2.new(0, 32, 0, 22)
+			b.Position = UDim2.new(1, x, 0.5, -11)
+			b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+			b.TextColor3 = Color3.new(1, 1, 1)
+			b.Font = Enum.Font.GothamBold
+			b.TextSize = 14
+			b.Text = text
+			b.ZIndex = 22
+			b.Parent = holder
+			corner(b, 5)
+			b.MouseButton1Click:Connect(function()
+				onDelta(sign)
+				refresh()
+			end)
+		end
+		mk("-", -72, -1)
+		mk("+", -36, 1)
+	end
+
+	local function onoff(v) return v and "ON" or "OFF" end
+	local function cycleNum(key, from, to)
+		CFG[key] = (CFG[key] >= to) and from or (CFG[key] + 1)
+	end
+	local function cycleList(key, list)
+		local idx = 1
+		for i, v in ipairs(list) do
+			if v == CFG[key] then idx = i end
+		end
+		CFG[key] = list[idx % #list + 1]
+	end
+
+	addRow(function() return "الخط: " .. onoff(CFG.Enabled) end, function() CFG.Enabled = not CFG.Enabled end)
+	addRow(function() return "مصدر الاتجاه: " .. tostring(SOURCES[CFG.Source]) end, function() cycleNum("Source", 1, #SOURCES) end)
+	addRow(function() return "الارتدادات: " .. CFG.Bounces end, function() cycleNum("Bounces", 1, 10) end)
+	addRow(function() return "ارتدادات الكرة المصدومة: " .. CFG.ObjBounces end, function() cycleNum("ObjBounces", 0, 8) end)
+	addRow(function() return "ارتدادات البيضاء بعد الاصطدام: " .. CFG.AfterBounces end, function() cycleNum("AfterBounces", 0, 6) end)
+	addRow(function() return "طول المسار بعد الاصطدام: x" .. CFG.LenMul end, function() cycleList("LenMul", { 1, 1.5, 2, 3 }) end)
+	addRow(function() return "كرة شبحية (Ghost): " .. onoff(CFG.Ghost) end, function() CFG.Ghost = not CFG.Ghost end)
+	addRow(function() return "مسار الكرة المصدومة: " .. onoff(CFG.ObjPath) end, function() CFG.ObjPath = not CFG.ObjPath end)
+	addRow(function() return "كشف الجيوب: " .. onoff(CFG.Pockets) end, function() CFG.Pockets = not CFG.Pockets end)
+	addRow(function() return "إظهار فم الجيب (معايرة): " .. onoff(CFG.ShowPockets) end, function() CFG.ShowPockets = not CFG.ShowPockets end)
+	addRow(function() return "حجم فم الجيب: x" .. CFG.PocketScale end, function() cycleList("PocketScale", { 0.8, 0.9, 1.0, 1.1, 1.2, 1.4 }) end)
+	addRow(function() return "الخريطة: " .. onoff(CFG.MiniMap) end, function() CFG.MiniMap = not CFG.MiniMap end)
+	addRow(function() return "موضع الخريطة: " .. CFG.MapPos end, function() CFG.MapCustom = nil cycleNum("MapPos", 1, 4) end)
+	addRow(function() return "حجم الخريطة: " .. CFG.MapSize end, function() cycleNum("MapSize", 1, 4) end)
+	addRow(function() return "تدوير الخريطة: " .. (CFG.MapRot * 90) .. "°" end, function() cycleNum("MapRot", 0, 3) end)
+	addRow(function() return "لوحة الحكم (HUD): " .. onoff(CFG.HUD) end, function() CFG.HUD = not CFG.HUD end)
+	addRow(function() return "عرض قوة السحب: " .. onoff(CFG.ShowPower) end, function() CFG.ShowPower = not CFG.ShowPower end)
+	addRow(function() return "إطار أسود للخطوط: " .. onoff(CFG.Outline) end, function() CFG.Outline = not CFG.Outline end)
+	addRow(function() return "لافتة الحالة: " .. onoff(CFG.ShowStatus) end, function() CFG.ShowStatus = not CFG.ShowStatus end)
+	addStepper(function() return string.format("ارتفاع الخطوط: %.2f", CFG.LineY) end, function(s)
+		CFG.LineY = math.clamp(math.floor((CFG.LineY + s * 0.05) * 100 + 0.5) / 100, -1, 1)
+	end)
+	addStepper(function() return string.format("هامش الجدار: %.2f", CFG.Cushion) end, function(s)
+		CFG.Cushion = math.clamp(math.floor((CFG.Cushion + s * 0.01) * 100 + 0.5) / 100, 0, 0.6)
+	end)
+	addRow(function() return "اختبار العرض (4 ثوانٍ)" end, function() testUntil = os.clock() + 4 end)
+	X.diagBtn = addRow(function() return "DIAG: سجّل 25 ثانية وانسخ التقرير" end, function() X.startDiag() end, true)
+	X.diagBtn.BackgroundColor3 = Color3.fromRGB(70, 60, 110)
+	local closeRow = addRow(function() return "إغلاق السكربت ✖" end, function()
+		if env.C8Line_Kill then env.C8Line_Kill() end
+	end, true)
+	closeRow.BackgroundColor3 = Color3.fromRGB(120, 45, 45)
+
+	local function openPanel(open)
+		panel.Visible = open
+		if open then
+			local vp = gui.AbsoluteSize
+			local bp = toggleBtn.AbsolutePosition
+			local px = bp.X + 46
+			if px + 276 > vp.X then px = bp.X - 276 end
+			local py = math.clamp(bp.Y, 4, math.max(4, vp.Y - 326))
+			panel.Position = UDim2.fromOffset(math.max(4, px), py)
+			for _, fn in ipairs(refreshers) do fn() end
+		end
+	end
+	makeDraggable(toggleBtn, toggleBtn, function() openPanel(not panel.Visible) end)
+end
+
+--=========================================================
+-- الحلقة (آخر الفريم بعد الكاميرا) + الإغلاق
+--=========================================================
+RunService:BindToRenderStep(BIND, Enum.RenderPriority.Last.Value, function(dt)
+	if not Running then return end
+	Camera = workspace.CurrentCamera
+	if not Camera then return end
+	hookCamera()
+	local ok, err = pcall(X.step, dt)
+	if not ok and not X.errShown then
+		X.errShown = true
+		warn("[C8AimLine] خطأ: " .. tostring(err))
+		X.statusLbl.Text = "خطأ: " .. tostring(err):sub(1, 70)
+		X.statusLbl.Visible = true
+	end
+	local ok2, err2 = pcall(projectAll)
+	if not ok2 and not X.errShown then
+		X.errShown = true
+		warn("[C8AimLine] خطأ إسقاط: " .. tostring(err2))
+	end
+	stepReady = true
+end)
+
+env.C8Line_Kill = function()
+	if not Running then return end
+	Running = false
+	pcall(function() RunService:UnbindFromRenderStep(BIND) end)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	conns = {}
+	pcall(function() gui:Destroy() end)
+	env.C8Line_Kill = nil
+	print("🎱 C8 AimLine closed")
+end
+
+print("🎱 Crazy8 AimLine جاهز — زر 🎱 يمين-أعلى اليسار (اسحبه لتحريكه)")
