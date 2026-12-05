@@ -62,8 +62,9 @@ local CFG = {
 }
 local SOURCES = { "CUE STICK", "CAMERA" }
 local MAP_W = { 170, 230, 300 }
-local CORNER_R, SIDE_R = 0.85, 0.6
+local CORNER_R, SIDE_R = 0.6, 0.45
 local STICK_MAX_DIST, CAMERA_MAX_DIST = 45, 70
+local STICK_PERP_MAX = 1.2 -- أقصى بعد عمودي بين محور العصا ومركز البيضاء
 
 --=========================================================
 -- أدوات واجهة
@@ -551,7 +552,7 @@ end
 
 local function isStickName(n)
 	n = n:lower()
-	if n:find("ball", 1, true) then return false end
+	if n:find("ball", 1, true) or n:find("stub", 1, true) then return false end
 	return (n:find("cue", 1, true) or n:find("stick", 1, true)
 		or n:find("taco", 1, true) or n:find("queue", 1, true)) ~= nil
 end
@@ -642,19 +643,38 @@ local function pickContext()
 				local _, dr = nearestCue(cues, rough)
 				near = dr ~= nil and dr <= STICK_MAX_DIST + 30
 			end
-			if near then
-				local h, cen = stickAxis(inst)
-				if h then
-					local c, d = nearestCue(cues, cen)
-					if c and d <= STICK_MAX_DIST and (not bestD or d < bestD) then
-						bestD, bestCue, stick = d, c, inst
-						local tb = Vector3.new(c[1].Position.X - cen.X, 0, c[1].Position.Z - cen.Z)
-						sdir = (tb:Dot(h) < 0) and -h or h
+				if near then
+					local h, cen = stickAxis(inst)
+					if h then
+						-- العصا الحقيقية محورها يمرّ بمركز البيضاء: نقيس البعد العمودي
+						for _, c in ipairs(cues) do
+							local v = Vector3.new(c[1].Position.X - cen.X, 0, c[1].Position.Z - cen.Z)
+							local along = v:Dot(h)
+							local perp = (v - h * along).Magnitude
+							if perp <= STICK_PERP_MAX and math.abs(along) <= STICK_MAX_DIST then
+								local score = perp
+								if inst.Name:lower() == "cuestick" then score = score - 0.5 end
+								if not bestD or score < bestD then
+									bestD, bestCue, stick = score, c, inst
+									sdir = (along < 0) and -h or h
+								end
+							end
+						end
 					end
 				end
 			end
+			if sdir then
+				lastStick.bc = bestCue
+			elseif #stickCands > 0 then
+				-- توجد عصي لكن لا واحدة مصطفة مع البيضاء (ليس دورك / العصا مخفية)
+				local lb = lastStick.bc
+				if lb and lb[1].Parent and lastStick.dir and os.clock() - lastStick.t < 0.6 then
+					bestCue = lb
+				else
+					return nil, "العصا غير مصطفة مع البيضاء (ليس دورك؟)"
+				end
+			end
 		end
-	end
 
 	local usedStick = sdir ~= nil
 	if not bestCue then
@@ -1073,7 +1093,7 @@ end
 
 local function mapPosition(W, H)
 	local p = CFG.MapPos
-	if p == 1 then return UDim2.new(1, -W - 8, 0, 80) end
+	if p == 1 then return UDim2.new(1, -W - 130, 0, 76) end
 	if p == 2 then return UDim2.new(0, 64, 0, 80) end
 	if p == 3 then return UDim2.new(1, -W - 8, 1, -H - 8) end
 	return UDim2.new(0, 8, 1, -H - 8)
